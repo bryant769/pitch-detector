@@ -4,6 +4,17 @@ import { useRef, useState } from "react";
 
 const NOTE_STRINGS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
+type PitchData = {
+  hz: number;
+  note: string;
+  cents: number;
+};
+
+type PitchLogEntry = {
+  time: number; // seconds since recording started
+  pitch: PitchData | null;
+};
+
 function frequencyToNote(hz: number) {
   const noteNum = 12 * (Math.log(hz / 440) / Math.log(2));
   const midi = Math.round(noteNum) + 69;
@@ -15,7 +26,8 @@ function frequencyToNote(hz: number) {
 
 export default function PitchRecorderPage() {
   const [isRecording, setIsRecording] = useState(false);
-  const [pitch, setPitch] = useState<{ hz: number; note: string; cents: number } | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [activePitch, setActivePitch] = useState<PitchData | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -23,6 +35,11 @@ export default function PitchRecorderPage() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  const startTimeRef = useRef<number>(0);
+  const pitchHistoryRef = useRef<PitchLogEntry[]>([]);
 
   const startSession = async () => {
     try {
@@ -41,7 +58,6 @@ export default function PitchRecorderPage() {
       });
       streamRef.current = stream;
 
-      // 1. Live Pitch Detection Setup
       const basePath = process.env.NEXT_PUBLIC_BASE_PATH || "";
       const audioCtx = new AudioContext();
       audioCtxRef.current = audioCtx;
@@ -50,20 +66,26 @@ export default function PitchRecorderPage() {
       const source = audioCtx.createMediaStreamSource(stream);
       const pitchNode = new AudioWorkletNode(audioCtx, "pitch-processor");
 
+      pitchHistoryRef.current = [];
+      startTimeRef.current = performance.now();
+
       pitchNode.port.onmessage = (event) => {
         const { hz } = event.data;
+        const elapsedSec = (performance.now() - startTimeRef.current) / 1000;
+
         if (hz > 50 && hz < 2000) {
           const { note, cents } = frequencyToNote(hz);
-          setPitch({ hz: Math.round(hz * 10) / 10, note, cents });
+          const data: PitchData = { hz: Math.round(hz * 10) / 10, note, cents };
+          setActivePitch(data);
+          pitchHistoryRef.current.push({ time: elapsedSec, pitch: data });
         } else {
-          setPitch(null);
+          setActivePitch(null);
+          pitchHistoryRef.current.push({ time: elapsedSec, pitch: null });
         }
       };
 
-      // Connect source -> worklet (do NOT connect to audioCtx.destination to avoid feedback)
       source.connect(pitchNode);
 
-      // 2. Simultaneous Audio Recording Setup
       const recorder = new MediaRecorder(stream);
       mediaRecorderRef.current = recorder;
       chunksRef.current = [];
@@ -89,7 +111,53 @@ export default function PitchRecorderPage() {
     streamRef.current?.getTracks().forEach((track) => track.stop());
     audioCtxRef.current?.close();
     setIsRecording(false);
-    setPitch(null);
+    setActivePitch(null);
+  };
+
+  // Smoothly sync pitch display with <audio> playback time using requestAnimationFrame
+  const syncPlaybackPitch = () => {
+    const audioEl = audioElRef.current;
+    if (!audioEl || audioEl.paused || audioEl.ended) return;
+
+    const currentTime = audioEl.currentTime;
+    const history = pitchHistoryRef.current;
+
+    // Find the closest recorded pitch sample at or before currentTime
+    let matched: PitchData | null = null;
+    for (let i = history.length - 1; i >= 0; i--) {
+      if (history[i].time <= currentTime) {
+        matched = history[i].pitch;
+        break;
+      }
+    }
+
+    setActivePitch(matched);
+    rafRef.current = requestAnimationFrame(syncPlaybackPitch);
+  };
+
+  const handlePlay = () => {
+    setIsPlaying(true);
+    rafRef.current = requestAnimationFrame(syncPlaybackPitch);
+  };
+
+  const handlePauseOrEnd = () => {
+    setIsPlaying(false);
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    setActivePitch(null);
+  };
+
+  const handleSeeked = () => {
+    const audioEl = audioElRef.current;
+    if (!audioEl) return;
+    const history = pitchHistoryRef.current;
+    let matched: PitchData | null = null;
+    for (let i = history.length - 1; i >= 0; i--) {
+      if (history[i].time <= audioEl.currentTime) {
+        matched = history[i].pitch;
+        break;
+      }
+    }
+    setActivePitch(matched);
   };
 
   return (
@@ -102,19 +170,27 @@ export default function PitchRecorderPage() {
           padding: "2rem",
           border: "1px solid #ccc",
           borderRadius: 12,
-          minHeight: 140,
+          minHeight: 155,
         }}
       >
-        {pitch ? (
+        <div style={{ fontSize: "0.85rem", color: "#666", marginBottom: "0.5rem", textTransform: "uppercase" }}>
+          {isRecording ? "Live Input" : isPlaying ? "Playback Pitch" : "Ready"}
+        </div>
+
+        {activePitch ? (
           <>
-            <div style={{ fontSize: "3.5rem", fontWeight: "bold" }}>{pitch.note}</div>
+            <div style={{ fontSize: "3.5rem", fontWeight: "bold" }}>{activePitch.note}</div>
             <div style={{ fontSize: "1.25rem", color: "#555" }}>
-              {pitch.hz} Hz ({pitch.cents >= 0 ? `+${pitch.cents}` : pitch.cents} cents)
+              {activePitch.hz} Hz ({activePitch.cents >= 0 ? `+${activePitch.cents}` : activePitch.cents} cents)
             </div>
           </>
         ) : (
           <div style={{ color: "#888", paddingTop: "1.5rem" }}>
-            {isRecording ? "Listening... sing or play a note" : "Click Start to begin"}
+            {isRecording
+              ? "Listening... sing or play a note"
+              : isPlaying
+              ? "No pitch detected at this timestamp"
+              : "Click Start to begin"}
           </div>
         )}
       </div>
@@ -148,7 +224,16 @@ export default function PitchRecorderPage() {
       {audioUrl && (
         <div style={{ marginTop: "2rem" }}>
           <h3>Recorded Take</h3>
-          <audio controls src={audioUrl} style={{ width: "100%" }} />
+          <audio
+            ref={audioElRef}
+            controls
+            src={audioUrl}
+            onPlay={handlePlay}
+            onPause={handlePauseOrEnd}
+            onEnded={handlePauseOrEnd}
+            onSeeked={handleSeeked}
+            style={{ width: "100%" }}
+          />
           <div style={{ marginTop: "0.5rem" }}>
             <a href={audioUrl} download="pitch-recording.webm">
               Download Audio
